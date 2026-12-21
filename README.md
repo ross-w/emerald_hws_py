@@ -105,6 +105,21 @@ evidence that does not prove one:
   was 401/403. The HTTP status is the stronger signal - require it if you intend to
   make a rejection terminal.
 
+### Finding out about a rejected password
+The connection is mostly rebuilt in the background, where there is nobody to raise
+`EmeraldAuthError` to. Pass `auth_error_callback` to be told when sign-in is rejected
+during a rebuild, for example because the account password has changed:
+
+```python
+def on_auth_error(err):
+    print(f"Emerald rejected the credentials: {err}")
+
+client = EmeraldHWS("your_email@example.com", "your_password", auth_error_callback=on_auth_error)
+```
+
+It is only called for an HTTP 401/403, runs on its own thread, and may be called again
+on each later rejection. `connect()` raises `EmeraldAuthError` directly instead.
+
 ## Callback for Updates
 You can register a callback function to be notified when the state of any hot water system changes:
 

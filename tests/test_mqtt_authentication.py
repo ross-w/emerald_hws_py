@@ -5,6 +5,7 @@ auto-reconnect replays it even after it expires. Most of these tests cover
 getting a fresh token into a new client when that happens.
 """
 
+import copy
 import re
 import threading
 from unittest.mock import Mock
@@ -122,7 +123,7 @@ def test_failed_refresh_is_not_raised(client, mock_requests, mocker, caplog):
     mocker.patch.object(client._connection_event, "is_set", return_value=False)
     mock_requests.post.side_effect = RequestException("api down")
 
-    client._refresh_refused_connection(client.mqttClient)
+    _refuse(client, mqtt5.ConnectReasonCode.NOT_AUTHORIZED)
 
     assert "Failed to reconnect after the broker refused" in caplog.text
 
@@ -186,6 +187,7 @@ def test_control_command_never_raises_auth_error(client, mocker):
 
 def test_rebuilds_while_down_share_the_sign_in_cooldown(client, mock_requests, mocker):
     mocker.patch.object(client._connection_event, "is_set", return_value=False)
+    client._refused_code = None
     mock_requests.post.reset_mock()
 
     for _ in range(3):
@@ -230,6 +232,13 @@ def test_refused_connect_fails_fast_and_can_be_retried(
     mqtt_client.stop.assert_called_once()
     assert hws.mqttClient is None
 
+    # Polling must not sign in again during the cooldown
+    with pytest.raises(EmeraldConnectionError, match="refused"):
+        hws.isOn("hws-1111-aaaa-2222-bbbb")
+    assert mock_requests.post.call_count == 1
+
+    # but a corrected password is tried straight away
+    hws.password = "corrected"
     mqtt_client.start.side_effect = None
     _issue_token(mock_requests, "second")
     mark_connected(hws, mocker)
@@ -237,3 +246,121 @@ def test_refused_connect_fails_fast_and_can_be_retried(
 
     assert _builds(mock_mqtt5_client_builder)[-1]["auth_token_value"] == "second"
     hws.disconnect()
+
+
+def test_all_devices_are_subscribed_when_the_broker_refuses(
+    client, mock_requests, mock_mqtt5_client_builder
+):
+    """Queued subscriptions apply if a retry connects, so all must be queued."""
+    properties = copy.deepcopy(client.properties)
+    pumps = properties[0]["heat_pump"]
+    pumps.append({**pumps[0], "id": "second-hws"})
+    client.properties = properties
+    mqtt_client = client.mqttClient
+    mqtt_client.subscribe.reset_mock()
+
+    def refuse():
+        client._refused_code = mqtt5.ConnectReasonCode.NOT_AUTHORIZED
+
+    mqtt_client.start.side_effect = refuse
+
+    with pytest.raises(EmeraldConnectionError, match="refused"):
+        client.reconnectMQTT()
+
+    topics = [
+        c.kwargs["subscribe_packet"].subscriptions[0].topic_filter
+        for c in mqtt_client.subscribe.call_args_list
+    ]
+    assert [t.split("/")[-1] for t in topics] == [p["id"] for p in pumps]
+
+
+def test_late_events_from_a_stopped_client_are_ignored(
+    mock_requests, mock_mqtt5_client_builder
+):
+    _issue_token(mock_requests, "first")
+    mock_requests.get.return_value.json.return_value = MOCK_PROPERTY_RESPONSE_SELF
+    hws = EmeraldHWS("test@example.com", "password")
+    builder = mock_mqtt5_client_builder.websockets_with_custom_authorizer
+    # The newest client connects as soon as it is started
+    builder.return_value.start.side_effect = lambda: builder.call_args.kwargs[
+        "on_lifecycle_connection_success"
+    ](Mock())
+    hws.connect()
+    hws.reconnectMQTT()
+    old, new = _builds(mock_mqtt5_client_builder)
+
+    refused = Mock(
+        connack_packet=Mock(
+            reason_code=mqtt5.ConnectReasonCode.NOT_AUTHORIZED, reason_string=None
+        )
+    )
+    old["on_lifecycle_connection_failure"](refused)
+    old["on_lifecycle_disconnection"](Mock())
+    old["on_lifecycle_stopped"](Mock())
+    assert hws._connection_event.is_set()
+    assert hws._refused_code is None
+
+    new["on_lifecycle_disconnection"](Mock())
+    assert not hws._connection_event.is_set()
+    hws.disconnect()
+
+
+def test_command_does_not_rebuild_with_a_refused_token(
+    client, mock_requests, mock_mqtt5_client_builder, mocker
+):
+    mocker.patch.object(client._connection_event, "is_set", return_value=False)
+    mocker.patch.object(client._connection_event, "wait", return_value=False)
+    client._refused_code = mqtt5.ConnectReasonCode.NOT_AUTHORIZED
+    client._next_sign_in = float("inf")
+
+    with pytest.raises(EmeraldConnectionError, match="refused"):
+        client.turnOn("hws-1111-aaaa-2222-bbbb")
+
+    assert len(_builds(mock_mqtt5_client_builder)) == 1
+
+
+def test_health_check_rebuilds_even_if_sign_in_is_down(
+    client, mock_requests, mock_mqtt5_client_builder
+):
+    mock_requests.post.side_effect = RequestException("api down")
+
+    client.reconnectMQTT(reason="health_check")
+
+    assert len(_builds(mock_mqtt5_client_builder)) == 2
+
+
+@pytest.mark.parametrize("status,expected", [(401, 1), (403, 1), (200, 0), (503, 0)])
+def test_auth_error_callback(client, mock_requests, status, expected):
+    """Only a real HTTP 401/403 is reported; the body code alone is not enough."""
+    errors = []
+
+    def callback(err):
+        # Must be able to do this without deadlocking on _mqtt_lock
+        client.disconnect()
+        errors.append(err)
+
+    client.auth_error_callback = callback
+    mock_requests.post.return_value.json.return_value = {"code": 401}
+    mock_requests.post.return_value.status_code = status
+
+    client.scheduled_reconnect()
+    for thread in threading.enumerate():
+        if thread.name == "emeraldhws-auth-error":
+            thread.join(timeout=5)
+
+    assert len(errors) == expected
+    assert all(isinstance(e, EmeraldAuthError) for e in errors)
+
+
+@pytest.mark.parametrize("timer", ["scheduled_reconnect", "check_connection_health"])
+def test_timer_firing_after_disconnect_does_nothing(client, mock_requests, timer):
+    client.disconnect()
+    client.last_message_time = 1.0
+    mock_requests.post.reset_mock()
+
+    getattr(client, timer)()
+
+    mock_requests.post.assert_not_called()
+    assert client.mqttClient is None
+    assert client.reconnect_timer is None
+    assert client.health_check_timer is None
