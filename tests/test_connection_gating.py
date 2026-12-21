@@ -71,14 +71,14 @@ def _simulate_disconnect(client, mocker, wait_results=(False, False)):
 
 
 def test_control_message_during_disconnect_reconnects_and_fails_fast(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """The headline case: a control message sent while disconnected must
     trigger a reconnect and raise a typed error, rather than go into the
     offline queue to block for 20s and then possibly be delivered late."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
 
     wait_mock = _simulate_disconnect(client, mocker)
@@ -109,12 +109,12 @@ def test_control_message_during_disconnect_reconnects_and_fails_fast(
 
 
 def test_control_message_publishes_normally_when_connected(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Happy path regression guard: a live connection must not reconnect."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     reconnect = mocker.patch.object(client, "reconnectMQTT")
 
@@ -125,13 +125,13 @@ def test_control_message_publishes_normally_when_connected(
 
 
 def test_control_message_publishes_after_successful_reconnect(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """awscrt did not recover on its own, but our reconnect worked - the
     publish goes ahead with an unchanged payload."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
 
     _simulate_disconnect(client, mocker, wait_results=(False, True))
@@ -151,14 +151,14 @@ def test_control_message_publishes_after_successful_reconnect(
 
 
 def test_transient_blip_is_ridden_out_without_tearing_down_the_client(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """A brief drop clears _connection_event, but awscrt is already
     auto-reconnecting with backoff. The gate must wait for that rather than
     stop() the client mid-recovery and force a full rebuild."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.stop.reset_mock()
 
@@ -174,14 +174,14 @@ def test_transient_blip_is_ridden_out_without_tearing_down_the_client(
 
 
 def test_status_update_during_disconnect_does_not_reconnect(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """requestStatusUpdate is reachable from inside reconnectMQTT (via
     _request_status_updates_safe), so its gate must never reconnect - that
     would have a reconnect re-enter itself, once per thread-pool worker."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
 
     wait_mock = _simulate_disconnect(client, mocker, wait_results=(False,))
@@ -196,12 +196,12 @@ def test_status_update_during_disconnect_does_not_reconnect(
 
 
 def test_status_update_publishes_normally_when_connected(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """The wait-only gate must not break the normal status refresh."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
 
     client.requestStatusUpdate(HWS_ID)
@@ -215,10 +215,7 @@ def test_status_update_publishes_normally_when_connected(
 def test_publish_timeout_becomes_emerald_timeout_error(
     raised,
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mocker,
 ):
     """A publish timeout must surface as EmeraldTimeoutError, which still
@@ -230,7 +227,7 @@ def test_publish_timeout_becomes_emerald_timeout_error(
     """
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.return_value = Mock(result=Mock(side_effect=raised()))
 
@@ -243,12 +240,12 @@ def test_publish_timeout_becomes_emerald_timeout_error(
 
 
 def test_publish_transport_error_becomes_emerald_connection_error(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Non-timeout transport failures must not leak to callers either."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.return_value = Mock(
         result=Mock(side_effect=RuntimeError("aws-crt exploded"))
@@ -261,11 +258,11 @@ def test_publish_transport_error_becomes_emerald_connection_error(
 
 
 def test_subscribe_timeout_becomes_emerald_timeout_error(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """The subscribe future is wrapped too."""
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.subscribe.return_value = Mock(
         result=Mock(side_effect=FuturesTimeoutError())
@@ -291,7 +288,7 @@ def test_subscribe_timeout_becomes_emerald_timeout_error(
 
 
 def test_missing_hws_raises_typed_error(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """The unknown-device error is typed, with its message preserved."""
     client = _connected_client(mock_requests, mocker)
@@ -303,18 +300,18 @@ def test_missing_hws_raises_typed_error(
 
 
 def test_keep_alive_interval_is_sixty_seconds(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """The aws-crt default is 20 minutes, which lets a half-open socket go
     undetected for that long. AWS IoT accepts 30-1200s."""
     _connected_client(mock_requests, mocker)
 
-    kwargs = mock_mqtt5_client_builder.websockets_with_default_aws_signing.call_args[1]
+    kwargs = mock_mqtt5_client_builder.websockets_with_custom_authorizer.call_args[1]
     assert kwargs["keep_alive_interval_sec"] == 60
 
 
 def test_iot_metrics_collection_is_disabled(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """awscrt's usage-metrics path must stay off.
 
@@ -323,19 +320,19 @@ def test_iot_metrics_collection_is_disabled(
     """
     _connected_client(mock_requests, mocker)
 
-    kwargs = mock_mqtt5_client_builder.websockets_with_default_aws_signing.call_args[1]
+    kwargs = mock_mqtt5_client_builder.websockets_with_custom_authorizer.call_args[1]
     assert kwargs["enable_metrics_collection"] is False
 
 
 def test_reconnect_is_skipped_if_connection_restored_while_waiting_for_lock(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Several threads can observe the same disconnect and queue on _mqtt_lock.
     The second one must not stop the healthy client the first just built - a
     QoS 1 publish already in flight on it would never get its PUBACK."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.stop.reset_mock()
 
@@ -346,13 +343,13 @@ def test_reconnect_is_skipped_if_connection_restored_while_waiting_for_lock(
 
 
 def test_scheduled_reconnect_still_rebuilds_a_healthy_connection(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """The skip must be opt-in: the 12-hourly refresh and the health check
     rebuild deliberately, while the connection is up."""
     client = _connected_client(mock_requests, mocker)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.stop.reset_mock()
 
@@ -362,17 +359,17 @@ def test_scheduled_reconnect_still_rebuilds_a_healthy_connection(
 
 
 def test_failed_reconnect_raises_typed_error(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
-    """connectMQTT makes live Cognito calls, which are likely to fail during
-    the outage that triggered the gate. Callers must not see botocore types."""
+    """Rebuilding the connection is likely to fail during the outage that
+    triggered the gate. Callers must not see awscrt types."""
     client = _connected_client(mock_requests, mocker)
 
     _simulate_disconnect(client, mocker, wait_results=(False,))
     mocker.patch.object(
         client,
         "reconnectMQTT",
-        side_effect=RuntimeError("botocore: could not connect to endpoint"),
+        side_effect=RuntimeError("awscrt: could not connect to endpoint"),
     )
 
     with pytest.raises(EmeraldConnectionError) as exc_info:
@@ -383,7 +380,7 @@ def test_failed_reconnect_raises_typed_error(
 
 
 def test_scheduled_reconnect_reschedules_itself_after_a_failure(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """A failed reconnect must never kill the timer - without the reschedule
     the process would never reconnect again for the rest of its life."""
@@ -401,7 +398,7 @@ def test_scheduled_reconnect_reschedules_itself_after_a_failure(
 
 
 def test_health_check_reschedules_itself_after_a_failed_reconnect(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Same for the health check, which is the shorter of the two timers and
     so the one recovery normally depends on."""

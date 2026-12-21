@@ -7,7 +7,6 @@ name = "emerald_hws"
 dynamic = ["version"]
 license = "MIT"
 dependencies = [
-    "boto3>=1.40.0,<2.0.0",
     "awsiotsdk>=1.24.0,<2.0.0",
     "requests>=2.25.0"
 ]

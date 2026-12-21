@@ -33,6 +33,7 @@ def test_failed_login(mock_requests):
     # Setup mock
     mock_response = Mock()
     mock_response.json.return_value = MOCK_LOGIN_FAILURE_RESPONSE
+    mock_response.status_code = 200
     mock_requests.post.return_value = mock_response
 
     # Create client and attempt login

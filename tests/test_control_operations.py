@@ -29,10 +29,7 @@ from .conftest import (
 )
 def test_control_operations_trigger_mqtt_publish(
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mocker,
     method_name,
     method_args,
@@ -60,13 +57,13 @@ def test_control_operations_trigger_mqtt_publish(
 
     # Verify MQTT publish was called
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.assert_called_once()
 
 
 def test_control_operation_auto_connects_when_disconnected(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that control operations auto-connect if client is not connected."""
     # Setup mocks
@@ -97,7 +94,7 @@ def test_control_operation_auto_connects_when_disconnected(
     # rather than the only one - assert on both, so a control message that
     # silently stopped being sent cannot pass on the comp_query alone.
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     commands = [
         json.loads(call[0][0].payload)[0]["command"]

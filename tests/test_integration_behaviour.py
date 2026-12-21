@@ -13,9 +13,7 @@ from .conftest import (
 )
 
 
-def test_complete_login_to_mqtt_flow(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
-):
+def test_complete_login_to_mqtt_flow(mock_requests, mock_mqtt5_client_builder, mocker):
     """Test complete user flow: login → get properties → connect MQTT → receive updates."""
     # Setup mocks
     mock_login = Mock()
@@ -54,7 +52,7 @@ def test_complete_login_to_mqtt_flow(
 
 
 def test_control_command_with_mqtt_response(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test end-to-end control flow: send command → receive MQTT response → verify state change."""
     # Setup mocks
@@ -89,7 +87,7 @@ def test_control_command_with_mqtt_response(
 
 
 def test_shared_property_integration_flow(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test integration flow with shared_property (customer account scenario)."""
     # Setup mocks for shared property response
@@ -122,9 +120,7 @@ def test_shared_property_integration_flow(
     assert client.isOn(hws_id) is True
 
 
-def test_mixed_properties_integration(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
-):
+def test_mixed_properties_integration(mock_requests, mock_mqtt5_client_builder, mocker):
     """Test integration with both self and shared properties."""
     from .conftest import MOCK_PROPERTY_RESPONSE_MIXED
 
@@ -166,7 +162,7 @@ def test_mixed_properties_integration(
 
 
 def test_state_persistence_through_reconnection(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that state persists during MQTT reconnection."""
     mock_login = Mock()
@@ -192,13 +188,13 @@ def test_state_persistence_through_reconnection(
 
     # Simulate reconnection (create new MQTT client)
     old_mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     client.reconnectMQTT()
 
     # Verify old client was stopped and new created
     old_mqtt_client.stop.assert_called()
-    assert mock_mqtt5_client_builder.websockets_with_default_aws_signing.call_count >= 2
+    assert mock_mqtt5_client_builder.websockets_with_custom_authorizer.call_count >= 2
 
     # Verify state persisted through reconnection
     assert client.properties[0]["heat_pump"][0]["last_state"]["temp_current"] == 59

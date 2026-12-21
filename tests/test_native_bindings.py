@@ -32,22 +32,12 @@ without any network or credentials.
 """
 
 import pytest
-from awscrt import auth
 from awsiot import mqtt5_client_builder
 
 # RFC 2606 reserves .invalid, so this name can never resolve. No .start() is
 # called either, so nothing here opens a socket regardless -- but a
 # guaranteed-dead endpoint removes any doubt about external dependencies.
 FAKE_ENDPOINT = "mqtt.example.invalid"
-FAKE_REGION = "ap-southeast-2"
-
-
-def _fake_credentials():
-    """Throwaway static credentials, never used to sign a real request."""
-    return auth.AwsCredentialsProvider.new_static(
-        access_key_id="AKIDEXAMPLE",
-        secret_access_key="secret",
-    )
 
 
 def test_awscrt_wrapper_native_arity_in_sync():
@@ -58,10 +48,12 @@ def test_awscrt_wrapper_native_arity_in_sync():
     failure described in the module docstring.
     """
     try:
-        client = mqtt5_client_builder.websockets_with_default_aws_signing(
+        client = mqtt5_client_builder.websockets_with_custom_authorizer(
             endpoint=FAKE_ENDPOINT,
-            region=FAKE_REGION,
-            credentials_provider=_fake_credentials(),
+            auth_authorizer_name="FakeAuthorizer",
+            auth_token_key_name="token",
+            auth_token_value="fake",
+            client_id="app_android_00000000",
         )  # builds Client -> _awscrt.mqtt5_client_new; no .start(), no network
     except TypeError as e:
         pytest.fail(
@@ -79,10 +71,12 @@ def test_metrics_disabled_build_crosses_native_binding():
     This is the production keyword combination, so it is the one worth exercising
     against the real awscrt. See the module docstring for why metrics are off.
     """
-    client = mqtt5_client_builder.websockets_with_default_aws_signing(
+    client = mqtt5_client_builder.websockets_with_custom_authorizer(
         endpoint=FAKE_ENDPOINT,
-        region=FAKE_REGION,
-        credentials_provider=_fake_credentials(),
+        auth_authorizer_name="FakeAuthorizer",
+        auth_token_key_name="token",
+        auth_token_value="fake",
+        client_id="app_android_00000000",
         enable_metrics_collection=False,
     )  # builds Client -> _awscrt.mqtt5_client_new; no .start(), no network
 
