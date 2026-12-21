@@ -3,13 +3,14 @@ import logging
 import random
 import threading
 import time
+import uuid
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from datetime import datetime
+from urllib.parse import quote
 
-import boto3
 import requests
-from awscrt import mqtt5, auth, io
+from awscrt import mqtt5
 from awsiot import mqtt5_client_builder
 
 # Bound by name so that patching the `requests` module (as the tests do) cannot
@@ -35,6 +36,23 @@ DEFAULT_REQUEST_TIMEOUT = 25.0
 # failures during its own outages.
 _AUTH_STATUSES = frozenset({401, 403})
 _AUTH_BODY_CODES = frozenset({401, 403})
+
+# CONNACK codes that mean the broker refused who we are, so retrying with the same
+# token cannot succeed.
+_MQTT_REFUSED_CODES = frozenset(
+    {
+        mqtt5.ConnectReasonCode.CLIENT_IDENTIFIER_NOT_VALID,
+        mqtt5.ConnectReasonCode.BAD_USERNAME_OR_PASSWORD,
+        mqtt5.ConnectReasonCode.NOT_AUTHORIZED,
+    }
+)
+
+# Seconds to wait after a sign-in before another may be made just to recover a
+# connection that is down. A broker that keeps refusing us must not turn every
+# retry into a sign-in. Shorter when the sign-in itself failed in a way that may
+# clear quickly.
+_SIGN_IN_COOLDOWN = 300.0
+_SIGN_IN_RETRY_DELAY = 30.0
 
 
 @contextmanager
@@ -66,7 +84,7 @@ class EmeraldHWS:
     }
 
     MQTT_HOST = "a13v32g67itvz9-ats.iot.ap-southeast-2.amazonaws.com"
-    COGNITO_IDENTITY_POOL_ID = "ap-southeast-2:f5bbb02c-c00e-4f10-acb3-e7d1b05268e8"
+    MQTT_AUTHORIZER_NAME = "EmeraldCustomAuthorizer-PROD"
 
     def __init__(
         self,
@@ -107,6 +125,13 @@ class EmeraldHWS:
         # ever acquired non-blocking, so overlapping refreshes collapse into
         # one - see _request_status_updates_safe.
         self._status_refresh_lock = threading.Lock()
+        # Same non-blocking use, for the re-login after a refused connection -
+        # see _refresh_refused_connection.
+        self._auth_refresh_lock = threading.Lock()
+        # time.monotonic() before which recovery should not sign in again
+        self._next_sign_in = 0.0
+        # CONNACK code if the broker refused the current client, else None
+        self._refused_code = None
         # Tracks whether connect() has finished its full setup (login, HWS
         # discovery, MQTT, subscriptions, timers). This is NOT a measure of
         # whether the socket is currently up - transient disconnects leave it
@@ -250,6 +275,22 @@ class EmeraldHWS:
         headers = dict(self.COMMON_HEADERS)
         error_message = "Failed to log into Emerald API with supplied credentials"
 
+        # Overwritten below unless the sign-in fails in a retryable way.
+        cooldown = _SIGN_IN_RETRY_DELAY
+        try:
+            token = self._request_token(url, headers, payload, error_message)
+            cooldown = _SIGN_IN_COOLDOWN
+        except EmeraldAuthError:
+            cooldown = _SIGN_IN_COOLDOWN
+            raise
+        finally:
+            self._next_sign_in = time.monotonic() + cooldown
+
+        self.token = token
+        return True
+
+    def _request_token(self, url, headers, payload, error_message):
+        """Call the sign-in endpoint and return the token it issues"""
         body, status = self._api_request(
             "post", url, headers, error_message, payload=payload, allow_auth_error=True
         )
@@ -263,9 +304,7 @@ class EmeraldHWS:
                 api_code=body.get("code"),
                 api_message=body.get("message"),
             )
-
-        self.token = token
-        return True
+        return token
 
     def getAllHWS(self):
         """Interrogates the API to list out all hot water systems on the account
@@ -348,15 +387,25 @@ class EmeraldHWS:
 
         self.update_callback = update_callback
 
-    def reconnectMQTT(self, reason="scheduled", skip_if_connected=False):
+    def reconnectMQTT(
+        self, reason="scheduled", skip_if_connected=False, refused_client=None
+    ):
         """Stops an existing MQTT connection and creates a new one
         :param reason: Reason for reconnection (scheduled, health_check, etc.)
         :param skip_if_connected: If True, do nothing when the connection came
             back while this call was waiting for the lock. Callers reconnecting
             *because* the connection is down should pass True; scheduled and
             health-check reconnects want the rebuild regardless.
+        :param refused_client: The client whose token the broker refused, if that
+            is why we are reconnecting. Does nothing if it is no longer the
+            current client, and only rebuilds with a newly issued token.
         """
         with self._mqtt_lock:
+            # Checked under the lock: disconnect() may have run while we waited,
+            # and rebuilding then would leave a live session nobody owns.
+            if refused_client is not None and self.mqttClient is not refused_client:
+                return
+
             # Re-checked under the lock: several threads can observe the same
             # disconnect and queue up here. Without this, the second one stops
             # the healthy client the first just built - and any QoS 1 publish
@@ -372,27 +421,8 @@ class EmeraldHWS:
                 f"emeraldhws: awsiot: Reconnecting MQTT connection (reason: {reason})"
             )
 
-            if self.mqttClient is not None:
-                # Clear connection event before stopping
-                self._connection_event.clear()
-
-                try:
-                    # Stop the client and wait for it to fully stop
-                    stop_future = self.mqttClient.stop()
-                    if stop_future:
-                        # Wait up to 10 seconds for clean shutdown
-                        stop_future.result(timeout=10)
-                    self.logger.debug(
-                        "emeraldhws: awsiot: MQTT client stopped successfully"
-                    )
-                except Exception as e:
-                    self.logger.warning(
-                        f"emeraldhws: awsiot: Error stopping MQTT client: {e}"
-                    )
-                finally:
-                    # Always clear the client reference
-                    self.mqttClient = None
-
+            self._refresh_token_for_rebuild(token_refused=refused_client is not None)
+            self._stop_mqtt_client()
             self.connectMQTT()
             self.subscribeAllHWS()
 
@@ -402,6 +432,56 @@ class EmeraldHWS:
 
         # Request fresh status from all HWS via MQTT (like the official app does)
         self._request_status_updates_safe()
+
+    def _refresh_token_for_rebuild(self, token_refused):
+        """Get a fresh token before the MQTT client is torn down and rebuilt.
+
+        The token is baked into the client when it is built. Raising from here
+        leaves the existing client running.
+
+        :param token_refused: whether the broker refused the current token
+        :raises EmeraldError: sign-in failed and rebuilding with the current
+            token would be pointless, or would risk a working connection
+        """
+        connected = self._connection_event.is_set()
+        if (
+            not connected
+            and not token_refused
+            and self.token
+            and time.monotonic() < self._next_sign_in
+        ):
+            return
+
+        try:
+            self.getLoginToken()
+        except EmeraldError as e:
+            if connected or token_refused or not self.token:
+                raise
+            # The connection is down and the token may well still be good, so an
+            # outage of the sign-in API alone should not keep us offline.
+            self.logger.warning(
+                "emeraldhws: awsiot: Sign-in failed, reconnecting with the "
+                f"existing token: {e}"
+            )
+
+    def _stop_mqtt_client(self):
+        """Stop and discard the MQTT client, if any. Call with _mqtt_lock held."""
+        if self.mqttClient is None:
+            return
+
+        # Clear connection event before stopping
+        self._connection_event.clear()
+        try:
+            # Stop the client and wait up to 10 seconds for a clean shutdown
+            stop_future = self.mqttClient.stop()
+            if stop_future:
+                stop_future.result(timeout=10)
+            self.logger.debug("emeraldhws: awsiot: MQTT client stopped successfully")
+        except Exception as e:
+            self.logger.warning(f"emeraldhws: awsiot: Error stopping MQTT client: {e}")
+        finally:
+            # Always clear the client reference
+            self.mqttClient = None
 
     def _ensure_mqtt_connected(self, reason, allow_reconnect=True, timeout=5):
         """Ensures the MQTT connection is live before an operation is published.
@@ -431,7 +511,7 @@ class EmeraldHWS:
         # Give the SDK's own auto-reconnect a chance first. A transient drop
         # clears _connection_event, but awscrt is already reconnecting with
         # backoff and usually recovers within seconds. Tearing the client down
-        # here would abort that and force a full rebuild (Cognito, websocket,
+        # here would abort that and force a full rebuild (sign-in, websocket,
         # re-subscribe every topic) for a blip that would have healed itself.
         if self._connection_event.wait(timeout=timeout):
             return
@@ -445,12 +525,15 @@ class EmeraldHWS:
         )
         try:
             self.reconnectMQTT(reason=reason, skip_if_connected=True)
+        except EmeraldAuthError as e:
+            # Callers may treat this type as "ask the user for a new password",
+            # which a control command is not the place to decide.
+            raise EmeraldConnectionError(f"Unable to reconnect to MQTT: {e}") from e
         except EmeraldError:
             raise
         except Exception as e:
-            # connectMQTT makes live Cognito calls, so this is a likely
-            # failure during the outage that got us here. Don't leak
-            # botocore/awscrt types to callers.
+            # Likely during the outage that got us here. Don't leak awscrt
+            # types to callers.
             raise EmeraldConnectionError(f"Unable to reconnect to MQTT: {e}") from e
 
         if not self._connection_event.wait(timeout=timeout):
@@ -513,31 +596,20 @@ class EmeraldHWS:
             # Clear the connection event before starting new connection
             self._connection_event.clear()
 
-            # Certificate path is available but not currently used in the connection
-            # os.path.join(os.path.dirname(__file__), '__assets__', 'SFSRootCAG2.pem')
-            identityPoolID = self.COGNITO_IDENTITY_POOL_ID
-            region = self.MQTT_HOST.split(".")[2]
-            cognito_endpoint = "cognito-identity." + region + ".amazonaws.com"
-            cognitoIdentityClient = boto3.client("cognito-identity", region_name=region)
+            if not self.token:
+                self.getLoginToken()
 
-            temporaryIdentityId = cognitoIdentityClient.get_id(
-                IdentityPoolId=identityPoolID
-            )
-            identityID = temporaryIdentityId["IdentityId"]
-            self.logger.debug(
-                "emeraldhws: awsiot: AWS IoT IdentityID: {}".format(identityID)
-            )
-
-            credentials_provider = auth.AwsCredentialsProvider.new_cognito(
-                endpoint=cognito_endpoint,
-                identity=identityID,
-                tls_ctx=io.ClientTlsContext(io.TlsContextOptions()),
-            )
-
-            client = mqtt5_client_builder.websockets_with_default_aws_signing(
+            # Authenticates the way the Emerald app does: an AWS IoT custom
+            # authorizer that accepts the sign-in token. The builder puts the
+            # token in the MQTT username unescaped, hence quote(). The SDK's own
+            # auto-reconnect replays this same token, so if it expires the broker
+            # refuses us until _refresh_refused_connection builds a new client.
+            client = mqtt5_client_builder.websockets_with_custom_authorizer(
                 endpoint=self.MQTT_HOST,
-                region=region,
-                credentials_provider=credentials_provider,
+                auth_authorizer_name=self.MQTT_AUTHORIZER_NAME,
+                auth_token_key_name="token",
+                auth_token_value=quote(self.token, safe=""),
+                client_id=f"app_android_{uuid.uuid4().hex[:8]}",
                 on_connection_interrupted=self.on_connection_interrupted,
                 on_connection_resumed=self.on_connection_resumed,
                 on_lifecycle_connection_success=self.on_lifecycle_connection_success,
@@ -557,15 +629,25 @@ class EmeraldHWS:
                 enable_metrics_collection=False,
             )
 
-            client.start()
+            # Set before start() so that a refusal always finds its client
+            self._refused_code = None
             self.mqttClient = client
+            client.start()
 
-            # Block until connection is established or timeout (30 seconds)
-            if not self._connection_event.wait(timeout=30):
-                self.logger.warning(
-                    "emeraldhws: awsiot: Connection establishment timed out after 30 seconds"
-                )
-                # Continue anyway - the connection may still succeed asynchronously
+            # Block until connected, refused, or 30 seconds have passed
+            for _ in range(60):
+                if self._connection_event.wait(timeout=0.5):
+                    return
+                if self._refused_code is not None:
+                    self.logger.warning(
+                        "emeraldhws: awsiot: Connection refused by the broker: "
+                        f"{self._refused_code!r}"
+                    )
+                    return
+            self.logger.warning(
+                "emeraldhws: awsiot: Connection establishment timed out after 30 seconds"
+            )
+            # Continue anyway - the connection may still succeed asynchronously
 
     def mqttDecodeUpdate(self, topic, payload):
         """Attempt to decode a received MQTT message and direct appropriately
@@ -627,6 +709,7 @@ class EmeraldHWS:
         # Reset failure counter and update connection state
         self.consecutive_failures = 0
         self.connection_state = "connected"
+        self._refused_code = None
         # Signal that connection is established
         self._connection_event.set()
         return
@@ -676,12 +759,16 @@ class EmeraldHWS:
                     f"emeraldhws: awsiot: CONNACK details: {connack.__dict__}"
                 )
 
-            if reason_code == mqtt5.ConnectReasonCode.CLIENT_IDENTIFIER_NOT_VALID:
-                self.logger.debug(
-                    "emeraldhws: awsiot: The client identifier is not valid. Getting a new login token."
-                )
-                self.getLoginToken()
-                self.reconnectMQTT(reason="invalid_client_id")
+            if reason_code in _MQTT_REFUSED_CODES:
+                self._refused_code = reason_code
+                # In a background thread: rebuilding waits for this client to
+                # stop, which cannot happen while its callback is blocked.
+                threading.Thread(
+                    target=self._refresh_refused_connection,
+                    args=(self.mqttClient,),
+                    name="emeraldhws-auth-refresh",
+                    daemon=True,
+                ).start()
         else:
             self.logger.debug(
                 "emeraldhws: awsiot: no CONNACK packet available in failure data"
@@ -694,6 +781,41 @@ class EmeraldHWS:
             )
 
         return
+
+    def _refresh_refused_connection(self, client):
+        """Sign in again and rebuild the MQTT client after the broker refused it.
+
+        Best-effort: runs on its own thread, so failures are logged, not raised.
+        The SDK keeps retrying the old client meanwhile, and its next refusal
+        after the cooldown brings us back here.
+
+        :param client: the client that was refused
+        """
+        with _try_acquire(self._auth_refresh_lock) as acquired:
+            # No client means disconnect() got in first; don't resurrect it.
+            if not acquired or client is None:
+                return
+
+            if time.monotonic() < self._next_sign_in:
+                self.logger.debug(
+                    "emeraldhws: awsiot: connection refused, but signed in too "
+                    "recently to try again yet"
+                )
+                return
+
+            # _mqtt_lock must not be held here: reconnectMQTT finishes with a
+            # status refresh whose worker threads need it.
+            try:
+                self.reconnectMQTT(
+                    reason="auth_refused",
+                    skip_if_connected=True,
+                    refused_client=client,
+                )
+            except Exception as e:
+                self.logger.warning(
+                    "emeraldhws: awsiot: Failed to reconnect after the broker "
+                    f"refused the connection: {e}"
+                )
 
     def on_lifecycle_stopped(self, lifecycle_stopped_data: mqtt5.LifecycleStoppedData):
         """Log message when stopped"""
@@ -1304,8 +1426,20 @@ class EmeraldHWS:
             self.logger.debug("emeraldhws: Connecting...")
             self.getLoginToken()
             self.getAllHWS()
-            self.connectMQTT()
-            self.subscribeAllHWS()
+            try:
+                self.connectMQTT()
+                if self._refused_code is not None:
+                    raise EmeraldConnectionError(
+                        "The MQTT broker refused the connection: "
+                        f"{self._refused_code!r}"
+                    )
+                self.subscribeAllHWS()
+            except Exception:
+                # Left running, it would retry forever with this token, and the
+                # next connect() would reuse it instead of building a new one.
+                with self._mqtt_lock:
+                    self._stop_mqtt_client()
+                raise
             self._setup_complete = True
 
             # Cancel any existing timers before starting new ones to prevent accumulation
@@ -1353,20 +1487,6 @@ class EmeraldHWS:
 
         # Stop MQTT client and reset connection state atomically
         with self._mqtt_lock:
-            if self.mqttClient is not None:
-                try:
-                    stop_future = self.mqttClient.stop()
-                    if stop_future:
-                        stop_future.result(timeout=10)
-                    self.logger.debug(
-                        "emeraldhws: MQTT client stopped successfully during disconnect"
-                    )
-                except Exception as e:
-                    self.logger.warning(
-                        f"emeraldhws: Error stopping MQTT client during disconnect: {e}"
-                    )
-                finally:
-                    self.mqttClient = None
-
+            self._stop_mqtt_client()
             self._setup_complete = False
             self._connection_event.clear()

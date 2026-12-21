@@ -29,10 +29,7 @@ from .conftest import (
 )
 def test_control_operations_send_correct_payload(
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mocker,
     method_name,
     method_args,
@@ -61,7 +58,7 @@ def test_control_operations_send_correct_payload(
 
     # Get the MQTT client mock and verify publish was called
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.assert_called_once()
 
@@ -100,7 +97,7 @@ def test_control_operations_send_correct_payload(
 
 
 def test_control_message_includes_property_details(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that control messages include correct property_id and hw_id from device status."""
     # Setup mocks
@@ -122,7 +119,7 @@ def test_control_message_includes_property_details(
 
     # Extract the payload
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     call_args = mqtt_client.publish.call_args
     publish_packet = call_args[0][0]
@@ -136,7 +133,7 @@ def test_control_message_includes_property_details(
 
 
 def test_control_message_fails_for_nonexistent_device(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that control operations fail gracefully for non-existent devices."""
     # Setup mocks
@@ -161,14 +158,12 @@ def test_control_message_fails_for_nonexistent_device(
 
     # Verify no MQTT message was sent
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.assert_not_called()
 
 
-def test_control_message_topic_format(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
-):
+def test_control_message_topic_format(mock_requests, mock_mqtt5_client_builder, mocker):
     """Test that control messages are sent to the correct MQTT topic."""
     # Setup mocks
     mock_login = Mock()
@@ -189,7 +184,7 @@ def test_control_message_topic_format(
 
     # Verify topic format
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     call_args = mqtt_client.publish.call_args
     publish_packet = call_args[0][0]

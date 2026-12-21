@@ -24,7 +24,7 @@ def _mock_api(mock_requests, property_response=MOCK_PROPERTY_RESPONSE_SELF):
 
 
 def test_auto_connection_on_operation_when_disconnected(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that operations auto-connect when client is disconnected."""
     mock_login = Mock()
@@ -47,12 +47,11 @@ def test_auto_connection_on_operation_when_disconnected(
 
     # Verify auto-connection occurred
     assert client._setup_complete
-    assert mock_boto3.client.called
-    assert mock_mqtt5_client_builder.websockets_with_default_aws_signing.called
+    assert mock_mqtt5_client_builder.websockets_with_custom_authorizer.called
 
 
 def test_status_requested_via_mqtt_on_initial_connect(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that connect() sends a comp_query to every HWS it discovers.
 
@@ -68,7 +67,7 @@ def test_status_requested_via_mqtt_on_initial_connect(
     client.connect()
 
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
 
     # One comp_query per heat pump - the self-owned one and the shared one.
@@ -93,7 +92,7 @@ def test_status_requested_via_mqtt_on_initial_connect(
 
 
 def test_status_not_requested_again_on_redundant_connect(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that a second connect() on a live client sends no further comp_query.
 
@@ -108,7 +107,7 @@ def test_status_not_requested_again_on_redundant_connect(
     client.connect()
 
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     assert mqtt_client.publish.call_count == 1
     mqtt_client.publish.reset_mock()
@@ -119,7 +118,7 @@ def test_status_not_requested_again_on_redundant_connect(
 
 
 def test_status_request_failure_on_initial_connect_is_non_fatal(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that connect() still completes when the startup comp_query fails.
 
@@ -129,7 +128,7 @@ def test_status_request_failure_on_initial_connect_is_non_fatal(
     _mock_api(mock_requests)
 
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.return_value.result.side_effect = Exception(
         "MQTT publish failed"
@@ -157,7 +156,7 @@ def test_status_request_failure_on_initial_connect_is_non_fatal(
 
 
 def test_concurrent_status_refresh_collapses_into_one(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that a refresh starting while another is in flight is skipped.
 
@@ -203,7 +202,7 @@ def test_concurrent_status_refresh_collapses_into_one(
 
 
 def test_nested_status_refresh_does_not_recurse(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that a refresh reaching back into itself on one thread is a no-op.
 
@@ -232,7 +231,7 @@ def test_nested_status_refresh_does_not_recurse(
 
 
 def test_status_refresh_skipped_when_setup_torn_down(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that a refresh is skipped if disconnect() lands underneath it.
 
@@ -259,7 +258,7 @@ def test_status_refresh_skipped_when_setup_torn_down(
 
 
 def test_status_refresh_failure_releases_the_guard(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that a raising refresh does not wedge the guard lock shut.
 
@@ -285,7 +284,7 @@ def test_status_refresh_failure_releases_the_guard(
 
 
 def test_status_requested_via_mqtt_during_reconnection(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that comp_query is sent via MQTT during reconnection to refresh state.
 
@@ -307,7 +306,7 @@ def test_status_requested_via_mqtt_during_reconnection(
     client.connect()
 
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
 
     # Record publish call count after initial connect
@@ -337,7 +336,7 @@ def test_status_requested_via_mqtt_during_reconnection(
 
 
 def test_status_request_failure_during_reconnection_is_non_fatal(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that a failed MQTT status request during reconnect doesn't break the connection."""
     mock_login = Mock()
@@ -354,7 +353,7 @@ def test_status_request_failure_during_reconnection_is_non_fatal(
 
     # Make MQTT publish fail on reconnect (simulating MQTT issues)
     mqtt_client = (
-        mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value
+        mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value
     )
     mqtt_client.publish.return_value.result.side_effect = Exception(
         "MQTT publish failed"
@@ -369,7 +368,7 @@ def test_status_request_failure_during_reconnection_is_non_fatal(
 
 
 def test_status_request_exception_during_reconnection_is_non_fatal(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that reconnect survives when requestAllStatusUpdates raises an exception."""
     mock_login = Mock()
@@ -398,7 +397,7 @@ def test_status_request_exception_during_reconnection_is_non_fatal(
 
 
 def test_mqtt_subscriptions_after_reconnection(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that MQTT subscriptions are re-established after reconnection."""
     mock_login = Mock()
@@ -416,13 +415,13 @@ def test_mqtt_subscriptions_after_reconnection(
 
     # Track subscription calls
     subscribe_calls = []
-    original_subscribe = mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value.subscribe
+    original_subscribe = mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value.subscribe
 
     def track_subscribe(*args, **kwargs):
         subscribe_calls.append(True)
         return original_subscribe(*args, **kwargs)
 
-    mock_mqtt5_client_builder.websockets_with_default_aws_signing.return_value.subscribe = track_subscribe
+    mock_mqtt5_client_builder.websockets_with_custom_authorizer.return_value.subscribe = track_subscribe
 
     # Initial connection should subscribe
     initial_subscribe_count = len(subscribe_calls)
@@ -435,7 +434,7 @@ def test_mqtt_subscriptions_after_reconnection(
 
 
 def test_disconnect_stops_mqtt_and_cancels_timers(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that disconnect() stops the MQTT client and cancels all timers."""
     mock_login = Mock()
@@ -473,7 +472,7 @@ def test_disconnect_stops_mqtt_and_cancels_timers(
 
 
 def test_disconnect_handles_missing_client_gracefully(
-    mock_requests, mock_boto3, mock_mqtt5_client_builder, mock_auth, mock_io, mocker
+    mock_requests, mock_mqtt5_client_builder, mocker
 ):
     """Test that disconnect() works even if MQTT client is already None."""
     client = EmeraldHWS("test@example.com", "password")

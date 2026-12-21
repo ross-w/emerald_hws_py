@@ -318,11 +318,6 @@ MOCK_PROPERTY_RESPONSE_EMPTY = {
     },
 }
 
-# AWS Cognito mock response
-MOCK_COGNITO_IDENTITY = {
-    "IdentityId": "ap-southeast-2:mock-identity-1111-2222-3333-4444"
-}
-
 # MQTT message examples
 MQTT_MSG_TEMP_UPDATE = b'[{\n\t\t"msg_id":\t"27180000",\n\t\t"namespace":\t"business",\n\t\t"command":\t"upload_status",\n\t\t"direction":\t"gw2app",\n\t\t"property_id":\t"prop-aaaa-1111-bbbb-2222",\n\t\t"device_id":\t"hws-1111-aaaa-2222-bbbb"\n\t}, {\n\t\t"temp_current":\t59\n\t}]'
 
@@ -427,16 +422,6 @@ def mock_requests(mocker):
 
 
 @pytest.fixture
-def mock_boto3(mocker):
-    """Mock boto3 for AWS Cognito."""
-    mock_client = Mock()
-    mock_client.get_id.return_value = MOCK_COGNITO_IDENTITY
-    mock_boto3 = mocker.patch("emerald_hws.emeraldhws.boto3")
-    mock_boto3.client.return_value = mock_client
-    return mock_boto3
-
-
-@pytest.fixture
 def mock_mqtt5_client_builder(mocker):
     """Mock MQTT5 client builder."""
     mock_client = Mock()
@@ -446,7 +431,7 @@ def mock_mqtt5_client_builder(mocker):
     mock_client.publish.return_value = Mock(result=Mock(return_value=None))
 
     mock_builder = mocker.patch("emerald_hws.emeraldhws.mqtt5_client_builder")
-    mock_builder.websockets_with_default_aws_signing.return_value = mock_client
+    mock_builder.websockets_with_custom_authorizer.return_value = mock_client
 
     return mock_builder
 
@@ -458,21 +443,6 @@ def mock_connection_event():
     Connection event patching is now done directly in tests via mocker.patch.object()
     """
     pass
-
-
-@pytest.fixture
-def mock_auth(mocker):
-    """Mock AWS auth credentials provider."""
-    mock_provider = Mock()
-    mock_auth = mocker.patch("emerald_hws.emeraldhws.auth")
-    mock_auth.AwsCredentialsProvider.new_cognito.return_value = mock_provider
-    return mock_auth
-
-
-@pytest.fixture
-def mock_io(mocker):
-    """Mock AWS IO TLS context."""
-    return mocker.patch("emerald_hws.emeraldhws.io")
 
 
 @pytest.fixture

@@ -17,10 +17,7 @@ from .conftest import (
 
 def test_get_full_status(
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mock_connection_event,
     mocker,
 ):
@@ -55,10 +52,7 @@ def test_get_full_status(
 
 def test_get_full_status_nonexistent_hws(
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mock_connection_event,
     mocker,
 ):
@@ -248,10 +242,7 @@ def test_get_info_nonexistent_hws():
 
 def test_list_hws(
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mock_connection_event,
     mocker,
 ):
@@ -282,10 +273,7 @@ def test_list_hws(
 
 def test_list_hws_multiple(
     mock_requests,
-    mock_boto3,
     mock_mqtt5_client_builder,
-    mock_auth,
-    mock_io,
     mock_connection_event,
     mocker,
 ):
