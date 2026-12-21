@@ -111,6 +111,10 @@ def test_evidence_is_appended_to_the_message(mock_requests):
         (500, {"code": 500, "message": "Internal error"}),
         (429, {"code": 429, "message": "Too many requests"}),
         (502, {"code": 502, "message": "Bad gateway"}),
+        # The status says outage, so the body code is not believed
+        (503, {"code": 401, "message": "Unauthorized"}),
+        (500, {"code": 403, "message": "Forbidden"}),
+        (429, {"code": 401, "message": "Unauthorized"}),
         (200, {"code": 5001, "message": "Something unrecognised"}),
         (200, {"code": 0, "message": "Unknown"}),
     ],
@@ -124,6 +128,20 @@ def test_server_side_failures_are_retryable_not_auth(mock_requests, status, body
     assert not isinstance(exc_info.value, EmeraldAuthError)
     assert exc_info.value.status_code == status
     assert exc_info.value.api_code == body["code"]
+
+
+@pytest.mark.parametrize("token", [12345, {"jwt": "x"}, ["x"], True, "", None])
+def test_unusable_token_is_an_api_error(mock_requests, token):
+    mock_requests.post.return_value = make_response(
+        {"code": 200, "token": token}, status_code=200
+    )
+    hws = client()
+
+    with pytest.raises(EmeraldApiError) as exc_info:
+        hws.getLoginToken()
+
+    assert not isinstance(exc_info.value, EmeraldAuthError)
+    assert hws.token == ""
 
 
 def test_html_403_is_not_an_auth_error(mock_requests):

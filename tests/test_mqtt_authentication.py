@@ -166,6 +166,7 @@ def test_down_connection_is_rebuilt_with_existing_token_if_sign_in_fails(
 ):
     mocker.patch.object(client._connection_event, "is_set", return_value=False)
     mock_requests.post.return_value.json.return_value = {"code": 401}
+    mock_requests.post.return_value.status_code = 401
 
     client.reconnectMQTT(skip_if_connected=True)
 

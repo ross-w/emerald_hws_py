@@ -237,7 +237,9 @@ class EmeraldHWS:
             evidence = None
             if status in _AUTH_STATUSES:
                 evidence = "http_status"
-            elif code in _AUTH_BODY_CODES:
+            elif code in _AUTH_BODY_CODES and 200 <= status < 300:
+                # Only from an otherwise-ok response: a 5xx carrying this code
+                # is an outage, not a verdict on the password.
                 evidence = "body_code"
             if evidence:
                 raise EmeraldAuthError(
@@ -296,8 +298,9 @@ class EmeraldHWS:
         )
 
         token = body.get("token")
-        if not token:
-            # A 200 with no token is a broken response, not a rejected password.
+        if not token or not isinstance(token, str):
+            # A 200 with no usable token is a broken response, not a rejected
+            # password.
             raise EmeraldApiError(
                 error_message,
                 status_code=status,
@@ -424,6 +427,9 @@ class EmeraldHWS:
             self._refresh_token_for_rebuild(token_refused=refused_client is not None)
             self._stop_mqtt_client()
             self.connectMQTT()
+            # Subscribe even if the broker refused us. The SDK keeps retrying and
+            # holds the subscription in its offline queue, so it still applies if
+            # a later attempt connects. Raising here instead would lose it.
             self.subscribeAllHWS()
 
             self.logger.info(
