@@ -34,6 +34,8 @@ without any network or credentials.
 import pytest
 from awsiot import mqtt5_client_builder
 
+from emerald_hws import EmeraldHWS
+
 # RFC 2606 reserves .invalid, so this name can never resolve. No .start() is
 # called either, so nothing here opens a socket regardless -- but a
 # guaranteed-dead endpoint removes any doubt about external dependencies.
@@ -81,3 +83,23 @@ def test_metrics_disabled_build_crosses_native_binding():
     )  # builds Client -> _awscrt.mqtt5_client_new; no .start(), no network
 
     assert client is not None
+
+
+def test_sdk_uses_every_callback_we_register(mocker):
+    """The builder silently ignores keyword arguments it does not know.
+
+    A callback under a wrong name therefore never fires, and nothing says so.
+    """
+    build = mocker.spy(mqtt5_client_builder, "websockets_with_custom_authorizer")
+    sdk_client = mocker.patch("awscrt.mqtt5.Client")
+    client = EmeraldHWS("test@example.com", "password")
+    client.token = "fake"
+    sdk_client.return_value.start.side_effect = client._connection_event.set
+
+    client.connectMQTT()
+
+    registered = {k: v for k, v in build.call_args.kwargs.items() if k[:3] == "on_"}
+    options = sdk_client.call_args.args or sdk_client.call_args.kwargs.values()
+    used = [value for option in options for value in vars(option).values()]
+    assert registered
+    assert [name for name, fn in registered.items() if fn not in used] == []
