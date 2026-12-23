@@ -132,6 +132,8 @@ class EmeraldHWS:
         # ever acquired non-blocking, so overlapping refreshes collapse into
         # one - see _request_status_updates_safe.
         self._status_refresh_lock = threading.Lock()
+        # Set to have whoever holds that lock go round again before finishing
+        self._status_refresh_again = threading.Event()
         # Same non-blocking use, for the re-login after a refused connection -
         # see _refresh_refused_connection.
         self._auth_refresh_lock = threading.Lock()
@@ -147,6 +149,11 @@ class EmeraldHWS:
         # connectMQTT holds that one while waiting for these very callbacks.
         self._mqtt_session = None
         self._session_lock = threading.RLock()
+        # Whether the current MQTT client's next connection must restore our
+        # subscriptions, because nobody is waiting to subscribe on it
+        self._restore_on_connect = False
+        # Counts connections, to tell whether one was lost and replaced meanwhile
+        self._connection_count = 0
         # Tracks whether connect() has finished its full setup (login, HWS
         # discovery, MQTT, subscriptions, timers). This is NOT a measure of
         # whether the socket is currently up - transient disconnects leave it
@@ -408,7 +415,7 @@ class EmeraldHWS:
         self.update_callback = update_callback
 
     def reconnectMQTT(
-        self, reason="scheduled", skip_if_connected=False, refused_client=None
+        self, reason="scheduled", skip_if_connected=False, expected_client=None
     ):
         """Stops an existing MQTT connection and creates a new one
         :param reason: Reason for reconnection (scheduled, health_check, etc.)
@@ -416,14 +423,13 @@ class EmeraldHWS:
             back while this call was waiting for the lock. Callers reconnecting
             *because* the connection is down should pass True; scheduled and
             health-check reconnects want the rebuild regardless.
-        :param refused_client: The client whose token the broker refused, if that
-            is why we are reconnecting. Does nothing if it is no longer the
-            current client, and only rebuilds with a newly issued token.
+        :param expected_client: The client to replace, if the problem is with one
+            in particular. Does nothing if it is no longer the current client.
         """
         with self._mqtt_lock:
             # Checked under the lock: disconnect() may have run while we waited,
             # and rebuilding then would leave a live session nobody owns.
-            if refused_client is not None and self.mqttClient is not refused_client:
+            if expected_client is not None and self.mqttClient is not expected_client:
                 return
 
             # Re-checked under the lock: several threads can observe the same
@@ -441,25 +447,51 @@ class EmeraldHWS:
                 f"emeraldhws: awsiot: Reconnecting MQTT connection (reason: {reason})"
             )
 
-            # A health check rebuild means messages have stopped arriving, so
-            # an apparently live connection is not worth protecting.
+            # These mean that messages are not arriving, so an apparently live
+            # connection is not worth protecting.
             self._refresh_token_for_rebuild(
                 keep_connection=self._connection_event.is_set()
-                and reason != "health_check"
+                and reason not in ("health_check", "resubscribe_failed")
             )
             self._stop_mqtt_client()
             self.connectMQTT()
             # Subscribe even if the broker refused us. The SDK keeps retrying and
             # holds the subscriptions in its offline queue, so they still apply if
             # a later attempt connects. subscribeAllHWS then raises the refusal.
-            self.subscribeAllHWS()
+            try:
+                self.subscribeAllHWS()
+            except Exception:
+                self._recover_when_connected()
+                raise
 
             self.logger.info(
                 f"emeraldhws: awsiot: MQTT reconnection completed (reason: {reason})"
             )
 
         # Request fresh status from all HWS via MQTT (like the official app does)
-        self._request_status_updates_safe()
+        self._request_status_updates_safe(again=True)
+
+    def _recover_when_connected(self):
+        """Arrange a status refresh after a rebuild that failed to subscribe.
+
+        The new client is left running and may connect at any time, but the
+        rebuild is about to raise and will not be there to follow it up.
+        """
+        # Under the lock, so that a connection is either seen here or sees the flag
+        with self._session_lock:
+            if not self._connection_event.is_set():
+                self._restore_on_connect = True
+                return
+
+        # Only a refresh, not a full restore: that rebuilds the client if it
+        # fails, which could go round in circles. In a background thread, as
+        # _mqtt_lock is held here and the refresh's workers need it.
+        threading.Thread(
+            target=self._request_status_updates_safe,
+            kwargs={"again": True},
+            name="emeraldhws-refresh-after-rebuild",
+            daemon=True,
+        ).start()
 
     def _refresh_token_for_rebuild(self, keep_connection):
         """Get a fresh token before the MQTT client is torn down and rebuilt.
@@ -473,11 +505,7 @@ class EmeraldHWS:
             would be pointless or would risk a working connection
         """
         token_refused = self._refused_code is not None
-        if (
-            not self._connection_event.is_set()
-            and self.token
-            and time.monotonic() < self._next_sign_in
-        ):
+        if not keep_connection and self.token and time.monotonic() < self._next_sign_in:
             if token_refused:
                 raise EmeraldConnectionError(
                     "The MQTT broker refused the connection, and it is too soon "
@@ -608,49 +636,63 @@ class EmeraldHWS:
         if not self._connection_event.wait(timeout=timeout):
             raise EmeraldConnectionError("MQTT connection unavailable")
 
-    def _request_status_updates_safe(self):
+    def _request_status_updates_safe(self, again=False):
         """Request status updates from all HWS, logging any failures.
 
-        Best-effort by design: three separate paths call this (initial connect,
-        reconnectMQTT, and on_connection_resumed), so it must never raise into
+        Best-effort by design: several separate paths call this (initial connect,
+        reconnectMQTT, and _restore_after_reconnect), so it must never raise into
         any of them, and it must tolerate being called while another refresh is
         already running.
 
         The non-blocking lock is what makes that safe. It is a plain Lock, not
-        an RLock, on purpose: requestAllStatusUpdates fans out over a thread
-        pool and each worker calls getFullStatus, which calls connect() if
-        setup was torn down underneath it - and connect() ends by calling this
-        method again. A re-entrant lock would let that recurse, one nested
-        thread pool per worker. Failing the acquire instead makes the nested
-        call a no-op, and skipping is correct: the refresh already in flight
-        covers the same devices.
-        """
-        with _try_acquire(self._status_refresh_lock) as acquired:
-            if not acquired:
-                self.logger.debug(
-                    "emeraldhws: awsiot: Status refresh already in progress, skipping"
-                )
-                return
+        an RLock, on purpose: if a refresh ever leads back here, failing the
+        acquire makes the nested call a no-op instead of letting it recurse.
+        Skipping is correct: the refresh already in flight covers the same
+        devices.
 
-            try:
-                # connect() releases _connect_lock before calling this, so a
-                # disconnect() can land in between and pull the client out from
-                # under us. Nothing to ask, and no client to ask over.
-                if self.mqttClient is None or not self._setup_complete:
+        :param again: Pass True after resubscribing. A refresh already in flight
+            may have asked before we were subscribed and so lost the answers, so
+            have it ask again rather than relying on it.
+        """
+        if again:
+            self._status_refresh_again.set()
+
+        while True:
+            with _try_acquire(self._status_refresh_lock) as acquired:
+                if not acquired:
                     self.logger.debug(
-                        "emeraldhws: awsiot: Skipping status refresh, MQTT setup not complete"
+                        "emeraldhws: awsiot: Status refresh already in progress, skipping"
                     )
                     return
-                self.requestAllStatusUpdates()
-            except Exception as e:
-                # Traceback included: this swallows the only view callers get
-                # of a fan-out failure, and the interesting ones are
-                # intermittent. Stays at warning rather than logger.exception's
-                # error - the refresh is best-effort and the client is fine.
-                self.logger.warning(
-                    f"emeraldhws: awsiot: Failed to request status updates: {e}",
-                    exc_info=True,
+                self._status_refresh_again.clear()
+                self._refresh_status()
+
+            # Checked after releasing the lock: a caller sets this before trying
+            # the lock, so if it found the lock taken we are certain to see it.
+            if not self._status_refresh_again.is_set():
+                return
+
+    def _refresh_status(self):
+        """Do one status refresh. Call with _status_refresh_lock held."""
+        try:
+            # connect() releases _connect_lock before its refresh, so a
+            # disconnect() can land in between and pull the client out from
+            # under us. Nothing to ask, and no client to ask over.
+            if self.mqttClient is None or not self._setup_complete:
+                self.logger.debug(
+                    "emeraldhws: awsiot: Skipping status refresh, MQTT setup not complete"
                 )
+                return
+            self.requestAllStatusUpdates()
+        except Exception as e:
+            # Traceback included: this swallows the only view callers get
+            # of a fan-out failure, and the interesting ones are
+            # intermittent. Stays at warning rather than logger.exception's
+            # error - the refresh is best-effort and the client is fine.
+            self.logger.warning(
+                f"emeraldhws: awsiot: Failed to request status updates: {e}",
+                exc_info=True,
+            )
 
     def connectMQTT(self):
         """Establishes a connection to Amazon IOT core's MQTT service"""
@@ -680,12 +722,6 @@ class EmeraldHWS:
                 auth_token_key_name="token",
                 auth_token_value=quote(self.token, safe=""),
                 client_id=f"app_android_{uuid.uuid4().hex[:8]}",
-                on_connection_interrupted=self._for_session(
-                    session, self.on_connection_interrupted
-                ),
-                on_connection_resumed=self._for_session(
-                    session, self.on_connection_resumed
-                ),
                 on_lifecycle_connection_success=self._for_session(
                     session, self.on_lifecycle_connection_success
                 ),
@@ -716,6 +752,7 @@ class EmeraldHWS:
             # Set before start() so that no event from this client is missed
             with self._session_lock:
                 self._mqtt_session = session
+                self._restore_on_connect = False
                 self._refused_code = None
                 self._connection_event.clear()
                 self.mqttClient = client
@@ -764,42 +801,85 @@ class EmeraldHWS:
         self.last_message_time = time.time()  # Update the last message time
         self.mqttDecodeUpdate(publish_packet.topic, publish_packet.payload)
 
-    def on_connection_interrupted(self, connection, error, **kwargs):
-        """Log error when MQTT is interrupted"""
-        error_code = getattr(error, "code", "unknown")
-        error_name = getattr(error, "name", "unknown")
-        self.logger.info(
-            f"emeraldhws: awsiot: Connection interrupted. Error: {error_name} (code: {error_code}), Message: {error}"
-        )
-
-    def on_connection_resumed(self, connection, return_code, session_present, **kwargs):
-        """Log message when MQTT is resumed and request fresh status from all HWS"""
-        self.logger.info(
-            "emeraldhws: awsiot: Connection resumed. return_code: {} session_present: {}".format(
-                return_code, session_present
-            )
-        )
-        # Request fresh status in a background thread so we don't block the
-        # AWS IoT MQTT callback thread / event loop with _wait_for_properties()
-        # and publish_future.result() calls.
-        threading.Thread(
-            target=self._request_status_updates_safe,
-            name="emeraldhws-status-refresh-on-resume",
-            daemon=True,
-        ).start()
-
     def on_lifecycle_connection_success(
         self, lifecycle_connect_success_data: mqtt5.LifecycleConnectSuccessData
     ):
-        """Log message when connection succeeded"""
+        """Record that we are connected, and restore subscriptions on a reconnect"""
         self.logger.debug("emeraldhws: awsiot: connection succeeded")
         # Reset failure counter and update connection state
         self.consecutive_failures = 0
         self.connection_state = "connected"
         self._refused_code = None
+        self._connection_count += 1
         # Signal that connection is established
         self._connection_event.set()
-        return
+
+        # Whoever built this client subscribes after its first connection, unless
+        # it has given up waiting. Any later connection is the SDK reconnecting by
+        # itself, which nobody else sees.
+        if not self._restore_on_connect:
+            self._restore_on_connect = True
+            return
+
+        self.logger.info("emeraldhws: awsiot: reconnected, restoring subscriptions")
+        # In a background thread: this waits for replies from the broker, which
+        # cannot arrive while the client's callback is blocked.
+        threading.Thread(
+            target=self._restore_after_reconnect,
+            args=(self.mqttClient,),
+            name="emeraldhws-restore-after-reconnect",
+            daemon=True,
+        ).start()
+
+    def _restore_after_reconnect(self, client):
+        """Resubscribe and refresh status after the SDK reconnected by itself.
+
+        Every connection starts a clean session, so the broker has forgotten our
+        subscriptions. Without this, commands still work but no status arrives
+        until the health check rebuilds the client.
+
+        Best-effort: runs on its own thread, so failures are logged, not raised.
+
+        :param client: the client that reconnected
+        """
+        connection = self._connection_count
+        try:
+            properties_list = self._wait_for_properties()
+            with self._mqtt_lock:
+                # Stopped or replaced meanwhile. Subscribing now would bring back
+                # a connection that disconnect() closed.
+                if client is None or self.mqttClient is not client:
+                    return
+                pending = self._send_all_subscriptions(properties_list)
+            # Outside the lock, so that commands are not held up
+            self._wait_for_all_subscriptions(pending)
+        except Exception as e:
+            self.logger.warning(
+                f"emeraldhws: awsiot: Failed to resubscribe after reconnecting: {e}"
+            )
+            self._rebuild_after_failed_restore(client, connection)
+            return
+
+        # Also covers anything the devices reported while we were not subscribed
+        self._request_status_updates_safe(again=True)
+
+    def _rebuild_after_failed_restore(self, client, connection):
+        """Replace a client that is connected but could not be resubscribed.
+
+        :param client: the client that reconnected
+        :param connection: _connection_count when the restore began
+        """
+        # If the connection was lost again, the next one gets its own restore
+        if not self._connection_event.is_set() or self._connection_count != connection:
+            return
+
+        try:
+            self.reconnectMQTT(reason="resubscribe_failed", expected_client=client)
+        except Exception as e:
+            self.logger.warning(
+                "emeraldhws: awsiot: Failed to rebuild the connection after "
+                f"resubscribing failed: {e}"
+            )
 
     def on_lifecycle_connection_failure(
         self, lifecycle_connection_failure: mqtt5.LifecycleConnectFailureData
@@ -896,7 +976,7 @@ class EmeraldHWS:
                 self.reconnectMQTT(
                     reason="auth_refused",
                     skip_if_connected=True,
-                    refused_client=client,
+                    expected_client=client,
                 )
             except Exception as e:
                 self.logger.warning(
@@ -940,10 +1020,13 @@ class EmeraldHWS:
                     f"emeraldhws: awsiot: disconnect data: {lifecycle_disconnect_data.__dict__}"
                 )
 
-        self.logger.info(f"emeraldhws: awsiot: disconnected - {reason}")
+        # Often the only clue, as a dropped socket comes with no packet
+        error = getattr(lifecycle_disconnect_data, "exception", None)
+        self.logger.info(f"emeraldhws: awsiot: disconnected - {reason}, error: {error}")
 
         # Do NOT set _setup_complete = False here. The AWS IoT SDK handles
-        # transient disconnections automatically (interrupt → auto-reconnect → resume).
+        # transient disconnections automatically, and we resubscribe once it is
+        # back (see on_lifecycle_connection_success).
         # Setting _setup_complete = False would cause getFullStatus/listHWS to
         # call connect(), creating a competing MQTT connection and duplicate timers.
         # Clearing _connection_event is what makes the publish paths notice: they
@@ -1147,7 +1230,7 @@ class EmeraldHWS:
     def _wait_for_subscription(self, id, subscribe_future, timeout=20):
         """Wait for the broker to acknowledge a subscription"""
         try:
-            subscribe_future.result(timeout)
+            suback = subscribe_future.result(timeout)
         except (FuturesTimeoutError, TimeoutError) as e:
             raise EmeraldTimeoutError(
                 f"Timed out subscribing to updates for HWS {id}"
@@ -1157,6 +1240,14 @@ class EmeraldHWS:
                 f"Failed to subscribe to updates for HWS {id}: {e}"
             ) from e
 
+        # The broker can acknowledge a subscription and still refuse it
+        for code in getattr(suback, "reason_codes", None) or []:
+            if code is not None and code >= 128:
+                self.logger.warning(
+                    "emeraldhws: awsiot: The broker refused the subscription for "
+                    f"HWS {id}: {code!r}"
+                )
+
     def getFullStatus(self, id):
         """Returns a dict with the full status of the specified HWS
         :param id: UUID of the HWS to get the status for
@@ -1165,6 +1256,10 @@ class EmeraldHWS:
         if not self._setup_complete:
             self.connect()
 
+        return self._find_hws(id)
+
+    def _find_hws(self, id):
+        """The details we hold for a HWS, or None. Never connects."""
         with self._state_lock:
             for properties in self.properties:
                 heat_pumps = properties.get("heat_pump", [])
@@ -1427,23 +1522,34 @@ class EmeraldHWS:
 
         properties_list = self._wait_for_properties()
         with self._mqtt_lock:
-            # Issue every subscription before waiting on any. If we are not
-            # connected yet they stay queued in the SDK, so one that times out
-            # must not stop the others from being queued too.
-            pending = [
-                (hws.get("id"), self._send_subscription(hws.get("id")))
-                for property in properties_list
-                for hws in property.get("heat_pump") or []
-            ]
+            pending = self._send_all_subscriptions(properties_list)
 
             if self._refused_code is not None:
                 raise self._refused_error()
 
-            deadline = time.monotonic() + 20
-            for id, subscribe_future in pending:
-                self._wait_for_subscription(
-                    id, subscribe_future, max(0, deadline - time.monotonic())
-                )
+            self._wait_for_all_subscriptions(pending)
+
+    def _send_all_subscriptions(self, properties_list):
+        """Issue the subscription for every HWS, without waiting on any.
+
+        If we are not connected yet they stay queued in the SDK, so one that
+        times out must not stop the others from being queued too.
+
+        :returns: List of (HWS id, future for the result)
+        """
+        return [
+            (hws.get("id"), self._send_subscription(hws.get("id")))
+            for property in properties_list
+            for hws in property.get("heat_pump") or []
+        ]
+
+    def _wait_for_all_subscriptions(self, pending):
+        """Wait up to 20 seconds in total for the broker to acknowledge them all"""
+        deadline = time.monotonic() + 20
+        for id, subscribe_future in pending:
+            self._wait_for_subscription(
+                id, subscribe_future, max(0, deadline - time.monotonic())
+            )
 
     def _refused_error(self):
         """The error to raise when the broker has refused the current token"""
@@ -1456,7 +1562,22 @@ class EmeraldHWS:
         This is what the official Emerald app does to get an immediate status update.
         :param id: The UUID of the requested HWS
         """
-        hwsdetail = self.getFullStatus(id)
+        # getFullStatus performs the cold-start connect() if needed
+        self._send_status_query(id, self.getFullStatus(id))
+
+    def _query_status_if_connected(self, id):
+        """As requestStatusUpdate, but never connects.
+
+        For refreshes, which run in the background: disconnect() can land while
+        one is under way, and connecting then would leave a live session that
+        nobody owns.
+        """
+        if not self._setup_complete:
+            raise EmeraldConnectionError("MQTT client not connected")
+        self._send_status_query(id, self._find_hws(id))
+
+    def _send_status_query(self, id, hwsdetail):
+        """Publish a comp_query to a HWS and wait for it to be accepted"""
         if not hwsdetail:
             raise EmeraldError(f"Unable to find HWS with ID {id}")
 
@@ -1508,6 +1629,7 @@ class EmeraldHWS:
 
         Uses a thread pool so that a slow or blocked publish for one device
         doesn't delay queries to other devices (each can block up to 20s).
+        Does not connect: a device is logged as failed if we are disconnected.
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -1524,7 +1646,7 @@ class EmeraldHWS:
 
         with ThreadPoolExecutor(max_workers=min(5, len(hws_ids))) as executor:
             future_to_id = {
-                executor.submit(self.requestStatusUpdate, hws_id): hws_id
+                executor.submit(self._query_status_if_connected, hws_id): hws_id
                 for hws_id in hws_ids
             }
             for future in as_completed(future_to_id):
@@ -1595,10 +1717,8 @@ class EmeraldHWS:
 
         # Seed state from MQTT rather than the REST snapshot, which lags behind
         # what the device reports. Mirrors reconnectMQTT, which does the same
-        # after resubscribing. Outside _connect_lock: requestStatusUpdate fans
-        # out over a thread pool and each worker calls getFullStatus, which
-        # calls connect() if setup is incomplete - and _connect_lock is a plain
-        # Lock, so re-entering it would deadlock.
+        # after resubscribing. Outside _connect_lock: this can take a while, and
+        # other threads' connect() calls should not have to wait for it.
         self._request_status_updates_safe()
 
     def disconnect(self):

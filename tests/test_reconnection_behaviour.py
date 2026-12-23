@@ -1,9 +1,15 @@
 """Tests for reconnection behaviour and state persistence."""
 
 import json
+import logging
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
-from emerald_hws import EmeraldHWS
+
+import pytest
+from awscrt import mqtt5
+
+from emerald_hws import EmeraldHWS, EmeraldTimeoutError
 from .conftest import (
     MOCK_LOGIN_RESPONSE,
     MOCK_PROPERTY_RESPONSE_MIXED,
@@ -206,10 +212,8 @@ def test_nested_status_refresh_does_not_recurse(
 ):
     """Test that a refresh reaching back into itself on one thread is a no-op.
 
-    requestAllStatusUpdates fans out to workers that call getFullStatus, which
-    calls connect() if setup was torn down - and connect() ends by refreshing.
-    The guard lock is non-reentrant precisely so that path stops here instead
-    of spawning a nested thread pool per worker.
+    The guard lock is non-reentrant precisely so that such a path stops here
+    instead of spawning a nested thread pool each time.
     """
     _mock_api(mock_requests)
 
@@ -236,9 +240,7 @@ def test_status_refresh_skipped_when_setup_torn_down(
     """Test that a refresh is skipped if disconnect() lands underneath it.
 
     connect() refreshes outside _connect_lock, so disconnect() can null the
-    client in between. Asking over a dead client is pointless, and letting it
-    through would have getFullStatus call connect() and stand up a competing
-    connection.
+    client in between. Asking over a dead client is pointless.
     """
     _mock_api(mock_requests)
 
@@ -482,3 +484,321 @@ def test_disconnect_handles_missing_client_gracefully(
 
     assert client.mqttClient is None
     assert client._setup_complete is False
+
+
+HWS_IDS = ["hws-1111-aaaa-2222-bbbb", "hws-9999-eeee-8888-ffff"]
+
+
+@pytest.fixture
+def live(mock_requests, mock_mqtt5_client_builder):
+    """A connected client with two heat pumps, plus the SDK side of it.
+
+    `events` holds the callbacks given to the builder, to be fired as the SDK
+    would. The mocked SDK client connects as soon as it is started.
+    """
+    _mock_api(mock_requests, MOCK_PROPERTY_RESPONSE_MIXED)
+    builder = mock_mqtt5_client_builder.websockets_with_custom_authorizer
+    sdk = builder.return_value
+    sdk.start.side_effect = lambda: builder.call_args.kwargs[
+        "on_lifecycle_connection_success"
+    ](Mock())
+
+    client = EmeraldHWS("test@example.com", "password")
+    client.connect()
+    yield SimpleNamespace(
+        client=client, sdk=sdk, builder=builder, events=builder.call_args.kwargs
+    )
+    client.disconnect()
+
+
+def _drop_and_reconnect(live):
+    """Lose the connection and have the SDK bring it back by itself."""
+    live.events["on_lifecycle_disconnection"](Mock())
+    assert not live.client._connection_event.is_set()
+    live.events["on_lifecycle_connection_success"](Mock())
+
+
+def _join_restore():
+    # In this order, as the first can start the second
+    for name in (
+        "emeraldhws-restore-after-reconnect",
+        "emeraldhws-refresh-after-rebuild",
+    ):
+        for thread in threading.enumerate():
+            if thread.name == name:
+                thread.join(timeout=5)
+                assert not thread.is_alive()
+
+
+def _subscribed_ids(sdk):
+    return [
+        c.kwargs["subscribe_packet"].subscriptions[0].topic_filter.split("/")[-1]
+        for c in sdk.subscribe.call_args_list
+    ]
+
+
+def _queried_ids(sdk):
+    headers = [json.loads(c.args[0].payload)[0] for c in sdk.publish.call_args_list]
+    assert all(h["command"] == "comp_query" for h in headers)
+    return sorted(h["device_id"] for h in headers)
+
+
+def test_first_connection_subscribes_once(live):
+    """connect() subscribes, so the first connection must not do so as well."""
+    _join_restore()
+    assert _subscribed_ids(live.sdk) == HWS_IDS
+    assert _queried_ids(live.sdk) == HWS_IDS
+
+
+def test_sdk_reconnect_restores_subscriptions_then_status(live, mock_requests):
+    """The broker forgets subscriptions on a drop, which froze the state."""
+    live.sdk.reset_mock()
+    mock_requests.post.reset_mock()
+
+    _drop_and_reconnect(live)
+    _join_restore()
+
+    assert _subscribed_ids(live.sdk) == HWS_IDS
+    assert _queried_ids(live.sdk) == HWS_IDS
+    # Asking before subscribing would lose the answer
+    calls = [c[0] for c in live.sdk.method_calls]
+    assert calls == ["subscribe", "subscribe", "publish", "publish"]
+    # Same client throughout: no rebuild, no sign-in
+    assert live.builder.call_count == 1
+    mock_requests.post.assert_not_called()
+
+
+def test_every_sdk_reconnect_restores_subscriptions(live):
+    for _ in range(3):
+        live.sdk.reset_mock()
+        _drop_and_reconnect(live)
+        _join_restore()
+        assert _subscribed_ids(live.sdk) == HWS_IDS
+
+
+def test_rebuilt_client_subscribes_once_then_restores_on_reconnect(live):
+    """A rebuild is a first connection again, not an SDK reconnect."""
+    live.sdk.reset_mock()
+    live.client.reconnectMQTT()
+    _join_restore()
+    assert _subscribed_ids(live.sdk) == HWS_IDS
+
+    live.sdk.reset_mock()
+    live.events = live.builder.call_args.kwargs
+    _drop_and_reconnect(live)
+    _join_restore()
+    assert _subscribed_ids(live.sdk) == HWS_IDS
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_restore_does_nothing_once_its_client_is_gone(live, replaced):
+    """disconnect() or a rebuild can land before the restore thread runs."""
+    client = live.client
+    old = client.mqttClient
+    client.disconnect()
+    if replaced:
+        client.mqttClient = Mock()
+    live.sdk.reset_mock()
+    live.builder.reset_mock()
+
+    client._restore_after_reconnect(old)
+
+    live.builder.assert_not_called()
+    live.sdk.subscribe.assert_not_called()
+    live.sdk.publish.assert_not_called()
+    if replaced:
+        client.mqttClient.subscribe.assert_not_called()
+    else:
+        assert client.mqttClient is None
+
+
+def test_failed_resubscribe_rebuilds_the_client(live, mock_requests, caplog):
+    """Otherwise the state stays frozen, although commands still work."""
+    live.sdk.reset_mock()
+    mock_requests.post.reset_mock()
+    granted = mqtt5.SubackPacket(reason_codes=[mqtt5.SubackReasonCode.GRANTED_QOS_1])
+    live.sdk.subscribe.return_value.result.side_effect = [
+        TimeoutError("no SUBACK"),
+        granted,
+        granted,
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="emerald_hws"):
+        _drop_and_reconnect(live)
+        _join_restore()
+
+    assert "Failed to resubscribe after reconnecting" in caplog.text
+    assert live.builder.call_count == 2
+    live.sdk.stop.assert_called_once()
+    assert _subscribed_ids(live.sdk) == HWS_IDS * 2
+    assert _queried_ids(live.sdk) == HWS_IDS
+    # The token was issued moments ago, so a flapping link must not cost sign-ins
+    mock_requests.post.assert_not_called()
+
+
+def test_resubscribe_that_keeps_failing_rebuilds_only_once(live, caplog):
+    live.sdk.subscribe.return_value.result.side_effect = Exception("no SUBACK")
+
+    with caplog.at_level(logging.WARNING, logger="emerald_hws"):
+        _drop_and_reconnect(live)
+        _join_restore()
+
+    assert "Failed to rebuild the connection" in caplog.text
+    assert live.builder.call_count == 2
+
+
+@pytest.mark.parametrize("back_up", [False, True])
+def test_no_rebuild_if_the_connection_dropped_again(live, back_up):
+    """The next connection has its own restore, so leave the SDK to it."""
+    failed = threading.Event()
+
+    def result(timeout):
+        if failed.is_set():
+            return mqtt5.SubackPacket(
+                reason_codes=[mqtt5.SubackReasonCode.GRANTED_QOS_1]
+            )
+        failed.set()
+        live.events["on_lifecycle_disconnection"](Mock())
+        if back_up:
+            live.events["on_lifecycle_connection_success"](Mock())
+        raise Exception("dropped again")
+
+    live.sdk.subscribe.return_value.result.side_effect = result
+    _drop_and_reconnect(live)
+    _join_restore()
+
+    assert live.builder.call_count == 1
+    live.sdk.stop.assert_not_called()
+
+
+def test_refresh_in_flight_is_repeated_after_resubscribing(live, mocker):
+    """It may have asked before we were subscribed, losing the answers."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def refresh():
+        started.set()
+        assert release.wait(timeout=5)
+
+    request_all = mocker.patch.object(
+        live.client, "requestAllStatusUpdates", side_effect=refresh
+    )
+    first = threading.Thread(target=live.client._request_status_updates_safe)
+    first.start()
+    try:
+        assert started.wait(timeout=5)
+        # However often this happens, asking once more is enough
+        for _ in range(3):
+            _drop_and_reconnect(live)
+            _join_restore()
+        assert request_all.call_count == 1
+    finally:
+        release.set()
+        first.join(timeout=5)
+
+    assert request_all.call_count == 2
+
+
+def _rebuild_during_outage(live, mocker, on_wait=lambda: None):
+    """Have reconnectMQTT give up on a new client that has not connected."""
+    live.sdk.reset_mock()
+    live.sdk.start.side_effect = None
+    waiting = live.sdk.subscribe.return_value.result
+
+    def result(timeout):
+        on_wait()
+        raise TimeoutError
+
+    waiting.side_effect = result
+    wait = mocker.patch.object(
+        live.client._connection_event, "wait", return_value=False
+    )
+    with pytest.raises(EmeraldTimeoutError):
+        live.client.reconnectMQTT(reason="health_check")
+    mocker.stop(wait)
+    waiting.side_effect = None
+    waiting.return_value = None
+
+
+def test_status_requested_when_a_rebuilt_client_connects_late(live, mocker):
+    """The rebuild gave up during an outage, so nobody else asks afterwards."""
+    _rebuild_during_outage(live, mocker)
+    live.sdk.publish.assert_not_called()
+
+    live.builder.call_args.kwargs["on_lifecycle_connection_success"](Mock())
+    _join_restore()
+
+    assert _queried_ids(live.sdk) == HWS_IDS
+    assert live.builder.call_count == 2
+
+
+def test_status_requested_when_connected_as_the_rebuild_gives_up(live, mocker):
+    def connect():
+        live.builder.call_args.kwargs["on_lifecycle_connection_success"](Mock())
+
+    _rebuild_during_outage(live, mocker, on_wait=connect)
+    _join_restore()
+
+    assert _queried_ids(live.sdk) == HWS_IDS
+    assert live.builder.call_count == 2
+
+
+def test_refresh_overtaken_by_disconnect_does_not_reconnect(live):
+    live.client.disconnect()
+    live.builder.reset_mock()
+
+    live.client.requestAllStatusUpdates()
+
+    live.builder.assert_not_called()
+    assert live.client.mqttClient is None
+
+
+def test_pending_resubscribe_blocks_neither_callback_nor_commands(live):
+    """Neither the SDK's thread nor a command may wait on the broker's reply."""
+    waiting = threading.Event()
+    release = threading.Event()
+
+    def result(timeout):
+        waiting.set()
+        assert release.wait(timeout=5)
+
+    live.sdk.subscribe.return_value.result.side_effect = result
+    try:
+        _drop_and_reconnect(live)  # returns although no reply has arrived
+        assert waiting.wait(timeout=5)
+
+        command = threading.Thread(target=live.client.turnOn, args=(HWS_IDS[0],))
+        command.start()
+        command.join(timeout=2)
+        assert not command.is_alive()
+    finally:
+        release.set()
+        _join_restore()
+
+
+def test_refused_subscription_is_logged(live, caplog):
+    live.sdk.subscribe.return_value.result.return_value = mqtt5.SubackPacket(
+        reason_codes=[mqtt5.SubackReasonCode.NOT_AUTHORIZED]
+    )
+    with caplog.at_level(logging.WARNING, logger="emerald_hws"):
+        live.client.subscribeForUpdates(HWS_IDS[0])
+    assert "refused the subscription" in caplog.text
+    assert "NOT_AUTHORIZED" in caplog.text
+
+
+def test_granted_subscription_is_not_reported_as_refused(live, caplog):
+    live.sdk.subscribe.return_value.result.return_value = mqtt5.SubackPacket(
+        reason_codes=[mqtt5.SubackReasonCode.GRANTED_QOS_1]
+    )
+    with caplog.at_level(logging.WARNING, logger="emerald_hws"):
+        live.client.subscribeForUpdates(HWS_IDS[0])
+    assert "refused" not in caplog.text
+
+
+def test_disconnect_log_says_why(live, caplog):
+    """A dropped socket has no DISCONNECT packet, only an exception."""
+    with caplog.at_level(logging.INFO, logger="emerald_hws"):
+        live.events["on_lifecycle_disconnection"](
+            mqtt5.LifecycleDisconnectData(exception=Exception("PING_TIMEOUT"))
+        )
+    assert "PING_TIMEOUT" in caplog.text
