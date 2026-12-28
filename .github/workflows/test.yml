@@ -6,16 +6,21 @@ on:
   pull_request:
     branches: [main]
   workflow_call: # Allow this workflow to be called by other workflows
+    secrets:
+      CODECOV_TOKEN:
+        required: false
 
 permissions:
   contents: read
-  checks: write
-  pull-requests: write
 
 jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write # Publish the test results check run
+      pull-requests: write # Comment test results on pull requests
     strategy:
       fail-fast: false
       matrix:
@@ -23,12 +28,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        # actions/checkout@v5
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        # actions/setup-python@v6
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -50,18 +55,17 @@ jobs:
             --junitxml=junit.xml
 
       - name: Upload coverage to Codecov
-        # codecov/codecov-action@v5.0.7
-        uses: codecov/codecov-action@5a1091511ad55cbe89839c7260b706298ca349f7
+        uses: codecov/codecov-action@v7.2.0
         if: matrix.python-version == '3.11'
         with:
+          token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage.xml
           flags: unittests
           name: codecov-umbrella
           fail_ci_if_error: false
 
       - name: Upload test results
-        # actions/upload-artifact@v6
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: test-results-${{ matrix.python-version }}
@@ -72,8 +76,7 @@ jobs:
           retention-days: 7
 
       - name: Publish test results
-        # EnricoMi/publish-unit-test-result-action@v2.18.0
-        uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f
+        uses: EnricoMi/publish-unit-test-result-action@v2.26.0
         if: always() && matrix.python-version == '3.11'
         with:
           files: junit.xml

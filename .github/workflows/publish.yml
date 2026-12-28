@@ -11,6 +11,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
   # Security validation (defense in depth - primary security is OIDC)
   security-check:
@@ -23,20 +26,20 @@ jobs:
         id: check
         run: |
           echo "🔒 Security validation:"
-          echo "Repository: ${{ github.repository }}"
-          echo "Actor: ${{ github.actor }}"
-          echo "Event: ${{ github.event_name }}"
-          echo "Ref: ${{ github.ref }}"
+          echo "Repository: ${GITHUB_REPOSITORY}"
+          echo "Actor: ${GITHUB_ACTOR}"
+          echo "Event: ${GITHUB_EVENT_NAME}"
+          echo "Ref: ${GITHUB_REF}"
           echo ""
 
           # Check repository (defense in depth - OIDC is primary security)
-          if [[ "${{ github.repository }}" == "ross-w/emerald_hws_py" ]]; then
+          if [[ "${GITHUB_REPOSITORY}" == "ross-w/emerald_hws_py" ]]; then
             echo "✅ Repository validation passed"
             echo "authorized=true" >> $GITHUB_OUTPUT
           else
             echo "❌ Repository validation failed"
             echo "Expected: ross-w/emerald_hws_py"
-            echo "Actual: ${{ github.repository }}"
+            echo "Actual: ${GITHUB_REPOSITORY}"
             echo "authorized=false" >> $GITHUB_OUTPUT
             echo ""
             echo "ℹ️  Note: Even if this check was bypassed, PyPI trusted publishing"
@@ -58,6 +61,8 @@ jobs:
       contents: read
       checks: write
       pull-requests: write
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   smoke-test:
     name: "Smoke Test"
@@ -74,18 +79,16 @@ jobs:
 
     steps:
       - name: "Checkout repository"
-        # actions/checkout@v5
-        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        uses: "actions/checkout@v7.0.1"
         with:
+          persist-credentials: false
           # Fetch full history for setuptools-scm version detection
           fetch-depth: 0
 
       - name: "Set up Python"
-        # actions/setup-python@v6
-        uses: "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
+        uses: "actions/setup-python@v7.1.0"
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: "Install package"
         run: |
@@ -95,13 +98,14 @@ jobs:
       - name: "Verify dynamic versioning for release"
         run: |
           python -c "
+          import os
           import emerald_hws
           from importlib.metadata import version
           pkg_version = version('emerald_hws')
           print(f'📦 Detected version: {pkg_version}')
 
           # For releases, ensure we have a proper version
-          if '${{ github.event_name }}' == 'release':
+          if os.environ['GITHUB_EVENT_NAME'] == 'release':
               if 'dev' in pkg_version or '+' in pkg_version:
                   print('❌ Development version detected for release')
                   print('   This suggests the release tag may not be properly formatted')
@@ -121,17 +125,15 @@ jobs:
 
     steps:
       - name: "Checkout repository"
-        # actions/checkout@v5
-        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        uses: "actions/checkout@v7.0.1"
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: "Set up Python"
-        # actions/setup-python@v6
-        uses: "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
+        uses: "actions/setup-python@v7.1.0"
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: "Install build tools"
         run: |
@@ -165,8 +167,7 @@ jobs:
           "
 
       - name: "Upload build artifacts"
-        # actions/upload-artifact@v6
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: dist-packages
           path: dist/
@@ -193,8 +194,7 @@ jobs:
 
     steps:
       - name: "Download build artifacts"
-        # actions/download-artifact@v7
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           name: dist-packages
           path: dist/
@@ -202,16 +202,16 @@ jobs:
       - name: "Final security and package validation"
         run: |
           echo "🔒 Final security context:"
-          echo "Repository: ${{ github.repository }}"
+          echo "Repository: ${GITHUB_REPOSITORY}"
           echo "Environment: pypi"
           echo "OIDC Token: Will be generated for this specific repository"
           echo ""
           echo "📦 Final package validation:"
           ls -la dist/
-          python -m pip install "packaging>=24.2"
-          python -m pip install twine
-          python -m twine check dist/*
 
+      # Keep gh-action-pypi-publish on a full SHA: it names its upload container
+      # image after this ref, and actions.lock does not cover container images.
+      # Run `gh actions-lock --no-narrow`; without the flag it becomes a tag again.
       - name: "Publish to Test PyPI"
         if: github.event.inputs.test_pypi == 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
@@ -226,13 +226,15 @@ jobs:
           print-hash: true
 
       - name: "Publication summary"
+        env:
+          TEST_PYPI: ${{ github.event.inputs.test_pypi }}
         run: |
-          if [[ "${{ github.event.inputs.test_pypi }}" == "true" ]]; then
+          if [[ "${TEST_PYPI}" == "true" ]]; then
             echo "✅ Package successfully published to Test PyPI"
             echo "🔗 View at: https://test.pypi.org/project/emerald-hws/"
           else
             echo "✅ Package successfully published to PyPI"
             echo "🔗 View at: https://pypi.org/project/emerald-hws/"
           fi
-          echo "📦 Published from release: ${{ github.ref_name }}"
+          echo "📦 Published from release: ${GITHUB_REF_NAME}"
           echo "🔒 Security: Verified via PyPI trusted publishing (OIDC)"

@@ -9,6 +9,9 @@ on:
       - "main"
   workflow_call: # Allow this workflow to be called by other workflows
 
+permissions:
+  contents: read
+
 jobs:
   smoke-test:
     name: "Import Test"
@@ -19,12 +22,12 @@ jobs:
 
     steps:
       - name: "Checkout repository"
-        # actions/checkout@v5
-        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        uses: "actions/checkout@v7.0.1"
+        with:
+          persist-credentials: false
 
       - name: "Set up Python ${{ matrix.python-version }}"
-        # actions/setup-python@v6
-        uses: "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
+        uses: "actions/setup-python@v7.1.0"
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
